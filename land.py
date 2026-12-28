@@ -25,10 +25,16 @@ HECTARE_M2 = Decimal("10000")
 
 ARABIC_INDIC = "٠١٢٣٤٥٦٧٨٩"
 EXTENDED_ARABIC_INDIC = "۰۱۲۳۴۵۶۷۸۹"
+ARABIC_DECIMAL = "\u066b"    # ٫ the decimal separator Arabic actually types
+ARABIC_THOUSANDS = "\u066c"  # ٬
+ARABIC_COMMA = "،"
 
 FEDDAN_WORDS = ("فدان", "فدانا", "أفدنة", "feddan", "fed", "feddans")
 QIRAT_WORDS = ("قيراط", "قيراطا", "قراريط", "qirat", "kirat", "qirats", "kirats")
 SAHM_WORDS = ("سهم", "سهما", "أسهم", "sahm", "sahms")
+# "فدان و500 متر" is how a plot with a feddan and some metres is written
+SQM_WORDS = ("م2", "م²", "متر", "مترا", "امتار", "أمتار", "مترمربع",
+             "m2", "m²", "sqm", "sq.m", "metre", "meter", "metres", "meters")
 
 
 def latin_digits(text):
@@ -39,6 +45,31 @@ def latin_digits(text):
     return text
 
 
+def plain_number(text, label):
+    """One number: a price, or an area already in square metres.
+
+    Thousands separators are dropped, the Arabic decimal separator is read as a
+    full stop, and anything that is not a single non-negative number is refused
+    by name, so the message says which value was wrong.
+    """
+    cleaned = (latin_digits(text)
+               .replace(ARABIC_DECIMAL, ".")
+               .replace(ARABIC_THOUSANDS, "")
+               .replace(ARABIC_COMMA, "")
+               .replace(",", "")
+               .replace(" ", "")
+               .replace("\u00a0", ""))
+    try:
+        number = Decimal(cleaned)
+    except InvalidOperation:
+        raise ValueError("%s %r is not a number" % (label, text))
+    if not number.is_finite():
+        raise ValueError("%s %r is not a number" % (label, text))
+    if number < 0:
+        raise ValueError("%s %r is negative" % (label, text))
+    return number
+
+
 def unit_of(word):
     word = word.strip().lower()
     if word in FEDDAN_WORDS:
@@ -47,14 +78,30 @@ def unit_of(word):
         return "qirat"
     if word in SAHM_WORDS:
         return "sahm"
+    if word in SQM_WORDS:
+        return "sqm"
     return None
 
 
 def parse(text):
     """Read an area written the way Egyptian land ads write it."""
-    cleaned = latin_digits(text).lower().replace("،", " ")
+    cleaned = latin_digits(text).lower()
+    cleaned = (cleaned.replace(ARABIC_DECIMAL, ".")
+                      .replace(ARABIC_THOUSANDS, " ")
+                      .replace(ARABIC_COMMA, " "))
+    # "2,5 فدان" is two and a half feddan, "10,500 فدان" is ten thousand five hundred:
+    # a comma between digits is a decimal comma unless it groups exactly three digits
+    def comma(match):
+        run = re.match(r"[0-9]+", cleaned[match.end():])
+        group = run.group(0) if run else ""
+        return "" if len(group) == 3 else "."
+
+    cleaned = re.sub(r"(?<=[0-9]),(?=[0-9])", comma, cleaned)
+    # "2فدان" and "12قيراط": ads often glue the number to its unit
+    cleaned = re.sub(r"(?<=[0-9])(?=[^\W\d_])", " ", cleaned)
     pieces = [piece for piece in re.split(r"[\s,]+|\u0648(?=\s)", cleaned) if piece]
-    parts = {"feddan": Decimal(0), "qirat": Decimal(0), "sahm": Decimal(0)}
+    parts = {"feddan": Decimal(0), "qirat": Decimal(0), "sahm": Decimal(0),
+             "sqm": Decimal(0)}
 
     number = None
     seen = False
@@ -63,10 +110,16 @@ def parse(text):
         if not piece:
             continue
         try:
-            number = Decimal(piece)
-            continue
+            value = Decimal(piece)
         except InvalidOperation:
-            pass
+            value = None
+        if value is not None:
+            if not value.is_finite():
+                raise ValueError("%r is not a number in %r" % (piece, text))
+            if value < 0:
+                raise ValueError("%r is a negative area in %r" % (piece, text))
+            number = value
+            continue
         unit = unit_of(piece)
         if unit is None:
             raise ValueError("do not know the unit %r in %r" % (piece, text))
@@ -76,15 +129,30 @@ def parse(text):
         seen = True
         number = None
 
+    if number is not None:
+        raise ValueError("the number %s in %r has no unit after it" % (count(number), text))
     if not seen:
-        raise ValueError("no feddan, qirat or sahm in %r" % text)
+        raise ValueError("no feddan, qirat, sahm or square metre in %r" % text)
     return parts
 
 
 def to_square_metres(parts):
     return (parts["feddan"] * FEDDAN_M2
             + parts["qirat"] * QIRAT_M2
-            + parts["sahm"] * SAHM_M2)
+            + parts["sahm"] * SAHM_M2
+            + parts.get("sqm", Decimal(0)))
+
+
+def in_units(parts):
+    """The same area in whole feddan and qirat, so 30 qirat reads as 1 feddan 6 qirat."""
+    per_feddan = QIRAT_PER_FEDDAN * SAHM_PER_QIRAT
+    total_sahm = (parts["feddan"] * per_feddan
+                  + parts["qirat"] * SAHM_PER_QIRAT
+                  + parts["sahm"])
+    feddan = int((total_sahm / per_feddan).to_integral_value(rounding=ROUND_FLOOR))
+    rest = total_sahm - feddan * per_feddan
+    qirat = int((rest / SAHM_PER_QIRAT).to_integral_value(rounding=ROUND_FLOOR))
+    return feddan, qirat, rest - qirat * SAHM_PER_QIRAT
 
 
 def from_square_metres(square_metres):
@@ -115,12 +183,19 @@ def money(number):
 
 def describe(parts, price=None, per_feddan=None):
     square_metres = to_square_metres(parts)
+    feddan, qirat, sahm = in_units(parts)
     lines = []
-    lines.append("  %s feddan + %s qirat + %s sahm"
-                 % (count(parts["feddan"]), count(parts["qirat"]), count(parts["sahm"])))
+    written = "  %s feddan + %s qirat + %s sahm" % (count(feddan), count(qirat), count(sahm))
+    if parts.get("sqm"):
+        written += " + %s m2" % count(parts["sqm"])
+    lines.append(written)
     lines.append("  = %s m2 = %s hectare = %s acre"
                  % (show(square_metres), show(square_metres / HECTARE_M2, 3),
                     show(square_metres / ACRE_M2, 3)))
+    if square_metres == 0:
+        if price is not None or per_feddan is not None:
+            lines.append("  the area is zero, so there is no price to divide by it")
+        return "\n".join(lines)
     if price is not None:
         lines.append("  price %s: %s per m2, %s per feddan, %s per qirat"
                      % (money(price), money(price / square_metres),
@@ -132,21 +207,30 @@ def describe(parts, price=None, per_feddan=None):
     return "\n".join(lines)
 
 
-def describe_square_metres(square_metres, price=None):
+def describe_square_metres(square_metres, price=None, per_feddan=None):
+    square_metres = Decimal(square_metres)
     parts = from_square_metres(square_metres)
     lines = ["  %s m2 = %s hectare = %s acre"
-             % (show(square_metres), show(Decimal(square_metres) / HECTARE_M2, 3),
-                show(Decimal(square_metres) / ACRE_M2, 3))]
+             % (show(square_metres), show(square_metres / HECTARE_M2, 3),
+                show(square_metres / ACRE_M2, 3))]
     lines.append("  = %d feddan, %d qirat, %d sahm, %s m2 left over"
                  % (parts["feddan"], parts["qirat"], parts["sahm"], show(parts["rest"])))
+    if square_metres == 0:
+        if price is not None or per_feddan is not None:
+            lines.append("  the area is zero, so there is no price to divide by it")
+        return "\n".join(lines)
     if price is not None:
         lines.append("  price %s: %s per m2, %s per feddan"
-                     % (money(price), money(price / Decimal(square_metres)),
-                        money(price / (Decimal(square_metres) / FEDDAN_M2))))
+                     % (money(price), money(price / square_metres),
+                        money(price / (square_metres / FEDDAN_M2))))
+    if per_feddan is not None:
+        lines.append("  at %s per feddan the land costs %s"
+                     % (money(per_feddan), money(per_feddan * square_metres / FEDDAN_M2)))
     return "\n".join(lines)
 
 
 def from_csv(path, area_column, price_column):
+    """Read a file of plots. A bad line is named and skipped, the rest still print."""
     with open(path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         fields = reader.fieldnames or []
@@ -154,14 +238,27 @@ def from_csv(path, area_column, price_column):
             raise SystemExit("%s has no column %r. Columns: %s" % (path, area_column, ", ".join(fields)))
         if price_column and price_column not in fields:
             raise SystemExit("%s has no column %r. Columns: %s" % (path, price_column, ", ".join(fields)))
-        for row in reader:
-            price = None
-            if price_column and row[price_column].strip():
-                price = Decimal(latin_digits(row[price_column]).replace(",", ""))
-            square_metres = to_square_metres(parse(row[area_column]))
-            print("%s -> %s m2%s"
-                  % (row[area_column], show(square_metres),
-                     ", %s per m2" % money(price / square_metres) if price is not None else ""))
+        failures = 0
+        for line, row in enumerate(reader, start=2):
+            try:
+                square_metres = to_square_metres(parse(row.get(area_column) or ""))
+                price = None
+                if price_column and (row.get(price_column) or "").strip():
+                    price = plain_number(row[price_column], "the price")
+            except ValueError as problem:
+                failures += 1
+                print("%s line %d: %s" % (path, line, problem), file=sys.stderr)
+                continue
+            text = "%s -> %s m2" % (row[area_column], show(square_metres))
+            if price is not None:
+                if square_metres == 0:
+                    text += ", the area is zero, so there is no price per m2"
+                else:
+                    text += ", %s per m2" % money(price / square_metres)
+            print(text)
+    if failures:
+        print("%s: %d line(s) could not be read" % (path, failures), file=sys.stderr)
+    return failures
 
 
 def main(argv=None):
@@ -175,22 +272,33 @@ def main(argv=None):
     parser.add_argument("--price-column", default="")
     args = parser.parse_args(argv)
 
-    price = Decimal(latin_digits(args.price).replace(",", "")) if args.price else None
-    per_feddan = Decimal(latin_digits(args.per_feddan).replace(",", "")) if args.per_feddan else None
+    try:
+        price = plain_number(args.price, "the price") if args.price else None
+        per_feddan = plain_number(args.per_feddan, "the price per feddan") if args.per_feddan else None
+    except ValueError as problem:
+        raise SystemExit(str(problem))
 
     if args.csv:
-        from_csv(args.csv, args.area_column, args.price_column)
-        return 0
+        if price is not None or per_feddan is not None:
+            raise SystemExit("with --csv each plot carries its own price in a column; "
+                             "drop --price and --per-feddan")
+        return 1 if from_csv(args.csv, args.area_column, args.price_column) else 0
 
     if args.sqm:
-        square_metres = Decimal(latin_digits(args.sqm).replace(",", ""))
-        print(describe_square_metres(square_metres, price))
+        try:
+            square_metres = plain_number(args.sqm, "the area")
+        except ValueError as problem:
+            raise SystemExit(str(problem))
+        print(describe_square_metres(square_metres, price=price, per_feddan=per_feddan))
         return 0
 
     if not args.area:
         parser.error("give an area, or --sqm, or --csv")
 
-    parts = parse(args.area)
+    try:
+        parts = parse(args.area)
+    except ValueError as problem:
+        raise SystemExit(str(problem))
     print(args.area)
     print(describe(parts, price=price, per_feddan=per_feddan))
     return 0

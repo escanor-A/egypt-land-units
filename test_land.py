@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -9,6 +11,19 @@ import land
 def assert_close(case, a, b, tolerance="0.01"):
     """Decimal division does not land exactly, so areas are compared to the centimetre."""
     case.assertLess(abs(Decimal(a) - Decimal(b)), Decimal(tolerance))
+
+
+def quietly(function, *args, **kwargs):
+    """Run something that prints, and keep the test output clean."""
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return function(*args, **kwargs)
+
+
+def a_file(text):
+    handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
+    handle.write(text)
+    handle.close()
+    return handle.name
 
 
 class TheUnits(unittest.TestCase):
@@ -64,6 +79,24 @@ class ReadingAnArea(unittest.TestCase):
         self.assertEqual(land.to_square_metres(land.parse("١٢ قيراط")),
                          land.to_square_metres(land.parse("12 قيراط")))
 
+    def test_digits_glued_to_the_unit(self):
+        parts = land.parse("2فدان و12قيراط")
+        self.assertEqual((parts["feddan"], parts["qirat"]), (2, 12))
+
+    def test_the_arabic_decimal_separator(self):
+        parts = land.parse("٢٫٥ فدان")
+        self.assertEqual(parts["feddan"], Decimal("2.5"))
+
+    def test_a_comma_between_digits_is_a_decimal_comma(self):
+        self.assertEqual(land.parse("2,5 فدان")["feddan"], Decimal("2.5"))
+
+    def test_a_comma_grouping_three_digits_is_a_thousands_separator(self):
+        self.assertEqual(land.parse("10,500 فدان")["feddan"], Decimal("10500"))
+
+    def test_square_metres_written_as_a_unit(self):
+        parts = land.parse("2 فدان و500 متر")
+        assert_close(self, land.to_square_metres(parts), "8901.66")
+
     def test_a_word_that_is_not_a_unit_is_refused(self):
         with self.assertRaises(ValueError):
             land.parse("1 acre")
@@ -71,6 +104,19 @@ class ReadingAnArea(unittest.TestCase):
     def test_text_with_no_unit_is_refused(self):
         with self.assertRaises(ValueError):
             land.parse("12")
+
+    def test_a_number_left_without_a_unit_is_refused(self):
+        with self.assertRaises(ValueError):
+            land.parse("2 فدان 12")
+
+    def test_a_negative_area_is_refused(self):
+        with self.assertRaises(ValueError):
+            land.parse("-2 فدان")
+
+    def test_not_a_number_is_refused(self):
+        for text in ("NaN فدان", "Infinity قيراط"):
+            with self.assertRaises(ValueError):
+                land.parse(text)
 
 
 class GoingBack(unittest.TestCase):
@@ -97,6 +143,12 @@ class GoingBack(unittest.TestCase):
                     + parts["rest"])
             self.assertLess(abs(back - Decimal(square_metres)), Decimal("0.01"), square_metres)
 
+    def test_qirat_are_folded_into_feddan(self):
+        self.assertEqual(land.in_units(land.parse("30 قيراط")), (1, 6, 0))
+
+    def test_a_decimal_feddan_reads_as_feddan_and_qirat(self):
+        self.assertEqual(land.in_units(land.parse("2.5 feddan")), (2, 12, 0))
+
 
 class Money(unittest.TestCase):
     def test_price_per_square_metre(self):
@@ -112,26 +164,89 @@ class Money(unittest.TestCase):
     def test_no_price_no_money_line(self):
         self.assertNotIn("EGP", land.describe(land.parse("1 فدان")))
 
+    def test_a_zero_area_with_a_price_says_so_instead_of_dividing_by_zero(self):
+        text = land.describe(land.parse("0 فدان"), price=Decimal("1000"))
+        self.assertIn("the area is zero", text)
+        text = land.describe_square_metres(Decimal("0"), price=Decimal("1000"))
+        self.assertIn("the area is zero", text)
+
+    def test_a_price_per_feddan_also_works_from_square_metres(self):
+        text = land.describe_square_metres(Decimal("10500"), per_feddan=Decimal("500000"))
+        self.assertIn("1,249,753.02 EGP", text)
+
+    def test_a_price_that_is_not_a_number_is_refused(self):
+        with self.assertRaises(ValueError):
+            land.plain_number("abc", "the price")
+        with self.assertRaises(ValueError):
+            land.plain_number("-5", "the price")
+
+    def test_thousands_separators_in_a_price(self):
+        self.assertEqual(land.plain_number("١٬٢٠٠٬٠٠٠", "the price"), Decimal("1200000"))
+        self.assertEqual(land.plain_number("1,200,000", "the price"), Decimal("1200000"))
+
 
 class TheCsv(unittest.TestCase):
     def test_a_small_file(self):
-        handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
-        handle.write("plot,area,price\nwest,2 فدان,2100000\nsmall,6 سهم,\n")
-        handle.close()
+        path = a_file("plot,area,price\nwest,2 فدان,2100000\nsmall,6 سهم,\n")
         try:
-            land.from_csv(handle.name, "area", "price")
+            self.assertEqual(quietly(land.from_csv, path, "area", "price"), 0)
         finally:
-            os.unlink(handle.name)
+            os.unlink(path)
 
     def test_a_missing_column_is_refused(self):
-        handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
-        handle.write("plot,size\nwest,2 فدان\n")
-        handle.close()
+        path = a_file("plot,size\nwest,2 فدان\n")
         try:
             with self.assertRaises(SystemExit):
-                land.from_csv(handle.name, "area", "")
+                quietly(land.from_csv, path, "area", "")
         finally:
-            os.unlink(handle.name)
+            os.unlink(path)
+
+    def test_a_bad_line_is_named_and_the_good_ones_still_print(self):
+        path = a_file("plot,area,price\nwest,2 فدان,2100000\nbad,12,500\nzero,0 فدان,1000\n")
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+                failures = land.from_csv(path, "area", "price")
+        finally:
+            os.unlink(path)
+        self.assertEqual(failures, 1)
+        self.assertIn("8,401.66 m2", printed.getvalue())
+        self.assertIn("the area is zero", printed.getvalue())
+
+    def test_a_price_column_that_is_not_a_number_is_named(self):
+        path = a_file("plot,area,price\nwest,2 فدان,not a price\n")
+        try:
+            self.assertEqual(quietly(land.from_csv, path, "area", "price"), 1)
+        finally:
+            os.unlink(path)
+
+    def test_a_missing_area_cell_is_named(self):
+        path = a_file("plot,area,price\nwest,,2100000\n")
+        try:
+            self.assertEqual(quietly(land.from_csv, path, "area", "price"), 1)
+        finally:
+            os.unlink(path)
+
+
+class TheCommandLine(unittest.TestCase):
+    def test_a_price_with_a_csv_is_refused(self):
+        path = a_file("plot,area\nwest,2 فدان\n")
+        try:
+            with self.assertRaises(SystemExit):
+                quietly(land.main, ["--csv", path, "--price", "1000"])
+        finally:
+            os.unlink(path)
+
+    def test_a_price_that_is_not_a_number_exits_cleanly(self):
+        with self.assertRaises(SystemExit):
+            quietly(land.main, ["1 فدان", "--price", "abc"])
+
+    def test_an_area_that_is_not_understood_exits_cleanly(self):
+        with self.assertRaises(SystemExit):
+            quietly(land.main, ["1 acre"])
+
+    def test_the_documented_example_still_prints_the_documented_numbers(self):
+        self.assertEqual(quietly(land.main, ["2 فدان و12 قيراط و6 سهم", "--price", "10545830"]), 0)
 
 
 if __name__ == "__main__":
